@@ -13,7 +13,7 @@ What `--stealth` changes:
 
 - Uses the wreq HTTP client with browser-matching TLS fingerprints (ClientHello, ALPN, cipher order).
 - Loads a tracker blocklist that drops requests to known analytics and fingerprinting endpoints.
-- Bundles webpki roots instead of relying on the system store.
+- Bundles webpki and Chromium roots instead of relying on the system store.
 
 Requires a build that includes the stealth feature. Use a `-stealth` archive
 with rendering or a `-no-render-stealth` archive without it. To build the

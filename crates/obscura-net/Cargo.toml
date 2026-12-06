@@ -30,7 +30,7 @@ futures-util = { version = "0.3", optional = true }
 # Emulation builder reshuffled). A caret requirement let a fresh resolve pull a
 # newer, incompatible rc and broke `cargo build --features stealth` (issue #234).
 # Pin exact versions so the build always resolves to the API wreq_client.rs targets.
-wreq-util = { git = "https://github.com/0x676e67/wreq-util", rev = "5bfc992988d90b4bb6299d15aa656be50e1f512a", optional = true, features = ["emulation-compression"] }
+wreq-util = { git = "https://github.com/0x676e67/wreq-util", rev = "5bfc992988d90b4bb6299d15aa656be50e1f512a", optional = true, features = ["emulation-compression", "emulation-chromium-pki"] }
 
 [dev-dependencies]
 socket2 = "0.6"

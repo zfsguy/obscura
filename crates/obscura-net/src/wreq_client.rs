@@ -58,9 +58,9 @@ impl wreq::dns::Resolve for SsrfGuardResolver {
 
 #[cfg(feature = "stealth")]
 pub const STEALTH_USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36";
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
 
-// The wreq emulation (Profile::Chrome145, Platform::Windows) sends this exact
+// The wreq emulation (Profile::Chrome157, Platform::Windows) sends this exact
 // UA and sec-ch-ua-platform "Windows" on the wire. navigator has to report the
 // same identity, otherwise the TLS/HTTP layer and the JS layer disagree and a
 // site cross-checks the mismatch as a bot signal.
@@ -232,7 +232,7 @@ impl StealthHttpClient {
     ) -> Self {
         use wreq::IntoEmulation;
         let mut emulation_opts = wreq_util::Emulation::builder()
-            .profile(wreq_util::Profile::Chrome145)
+            .profile(wreq_util::Profile::Chrome157)
             .platform(wreq_util::Platform::Windows)
             .build()
             .into_emulation();
@@ -279,7 +279,7 @@ impl StealthHttpClient {
         //    here would silently discard the Chrome fingerprint — the whole point of this client.
         //    `tls_cert_store` is a separate field on the config and composes with emulation.
         //
-        // 2. Opt-in only. Supplying a store REPLACES the webpki roots (see `set_cert_store` in
+        // 2. Opt-in only. Supplying a store REPLACES the bundled roots (see `set_cert_store` in
         //    `tls/conn/ext.rs`), it does not add to them. Applying it unconditionally would break
         //    every ordinary site whenever the bundle is incomplete. With neither variable set,
         //    behaviour is byte-for-byte what it was before.
@@ -321,7 +321,7 @@ impl StealthHttpClient {
     }
 
     /// Overrides the emulation's User-Agent for every request (`--user-agent`).
-    /// `None` keeps the Chrome145/Windows emulation UA untouched.
+    /// `None` keeps the Chrome157/Windows emulation UA untouched.
     pub fn with_user_agent(mut self, user_agent: Option<String>) -> Self {
         self.user_agent_hints = user_agent.as_deref().map(chrome_client_hints);
         self.user_agent = user_agent;
@@ -433,8 +433,12 @@ impl StealthHttpClient {
             validate_request_mode(&request, &current_url)?;
             let mut req = self.client.request(method.clone(), current_url.as_str());
 
+            // Navigations keep the emulation profile's Accept, which changes
+            // between Chrome versions.
+            if request.mode != RequestMode::Navigate {
+                req = req.header("accept", request.accept());
+            }
             req = req
-                .header("accept", request.accept())
                 .header("sec-fetch-site", request_fetch_site(&request, &current_url, redirect_tainted))
                 .header("sec-fetch-mode", request.mode.header_value())
                 .header("sec-fetch-dest", request.destination());
