@@ -230,10 +230,20 @@ impl StealthHttpClient {
         proxy_url: Option<&str>,
         allow_private_network: bool,
     ) -> Self {
-        let emulation_opts = wreq_util::Emulation::builder()
+        use wreq::IntoEmulation;
+        let mut emulation_opts = wreq_util::Emulation::builder()
             .profile(wreq_util::Profile::Chrome145)
             .platform(wreq_util::Platform::Windows)
-            .build();
+            .build()
+            .into_emulation();
+        // The profile's default headers describe a navigation, and wreq fills
+        // in any header a request leaves unset. Drop the two Chrome sends only
+        // on navigations, where fetch_request sets them itself. Rebuild the map
+        // rather than remove(), which would reorder the remaining headers.
+        emulation_opts.headers = emulation_opts.headers.iter()
+            .filter(|(name, _)| !matches!(name.as_str(), "upgrade-insecure-requests" | "sec-fetch-user"))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
 
         let mut builder = wreq::Client::builder()
             .emulation(emulation_opts)
@@ -827,6 +837,10 @@ mod tests {
                         .filter(|(key, _)| key.eq_ignore_ascii_case(name))
                         .map(|(_, value)| value.trim()).collect::<Vec<_>>();
                     assert_eq!(values, vec![expected], "{name}: scripted={scripted}, override={override_mode}: {wire}");
+                }
+                for name in ["upgrade-insecure-requests", "sec-fetch-user"] {
+                    let sent = wire.lines().any(|line| line.split_once(':').is_some_and(|(key, _)| key.eq_ignore_ascii_case(name)));
+                    assert_eq!(sent, !scripted, "{name}: scripted={scripted}: {wire}");
                 }
             }
         }
