@@ -309,6 +309,27 @@ impl ResourceRequest {
         }
     }
 
+    /// The fetch metadata Chrome sends with this request to `target`: Accept,
+    /// Sec-Fetch-Site, Sec-Fetch-Mode, Sec-Fetch-Dest, the Referer the default
+    /// referrer policy allows, and for fetch()/XHR their Priority.
+    /// `redirect_tainted` is true once a redirect chain has left the
+    /// initiator's origin.
+    pub fn fetch_metadata_headers(&self, target: &Url, redirect_tainted: bool) -> Vec<(&'static str, String)> {
+        let mut headers = vec![
+            ("accept", self.accept().to_string()),
+            ("sec-fetch-site", request_fetch_site(self, target, redirect_tainted).to_string()),
+            ("sec-fetch-mode", self.mode.header_value().to_string()),
+            ("sec-fetch-dest", self.destination().to_string()),
+        ];
+        if let Some(referer) = request_referrer(self.referrer.as_ref().or(self.initiator.as_ref()), target) {
+            headers.push(("referer", referer));
+        }
+        if matches!(self.resource_type, ResourceType::Xhr | ResourceType::Fetch) {
+            headers.push(("priority", "u=1, i".to_string()));
+        }
+        headers
+    }
+
     pub(crate) fn sends_credentials_to(&self, target: &Url) -> bool {
         match self.credentials {
             RequestCredentials::Omit => false,
@@ -483,6 +504,13 @@ pub(crate) fn same_site_context(
     } else {
         SameSiteContext::CrossSite
     }
+}
+
+/// The Referer a document at `source` sends to `target` under the default
+/// strict-origin-when-cross-origin policy, which is also what the target
+/// document then reports as `document.referrer`.
+pub fn default_referrer(source: &str, target: &str) -> Option<String> {
+    request_referrer(Some(&Url::parse(source).ok()?), &Url::parse(target).ok()?)
 }
 
 pub(crate) fn request_referrer(source: Option<&Url>, target: &Url) -> Option<String> {

@@ -1172,6 +1172,10 @@ impl ObscuraJsRuntime {
 
     /// The origin of the document this runtime is running, or `"null"` for a
     /// scheme that has no tuple origin.
+    pub(crate) fn page_state(&self) -> crate::ops::SharedState {
+        self.state.clone()
+    }
+
     pub(crate) fn page_origin(&self) -> String {
         let url = self.state.borrow().url.clone();
         match url::Url::parse(&url) {

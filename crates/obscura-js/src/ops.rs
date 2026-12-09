@@ -19,7 +19,7 @@ use obscura_net::{
     CallbackRegistry, CookieJar, ObscuraHttpClient, RequestInfo, ResourceType, Response,
     SameSiteContext, same_site,
 };
-#[cfg(feature = "render")]
+#[cfg(any(feature = "render", feature = "stealth"))]
 use obscura_net::{RequestCredentials, RequestMode, ResourceRequest};
 use tokio::sync::Mutex;
 
@@ -530,6 +530,9 @@ pub struct ObscuraState {
     /// browser/API navigations leave this empty; document-initiated
     /// navigations set it to the source document URL.
     pub referrer: String,
+    /// `location.ancestorOrigins`: the origins of the documents above this
+    /// one, nearest first. Empty for the top-level document.
+    pub ancestor_origins: Vec<String>,
     pub navigation_timing: NavigationTiming,
     pub blocked_urls: Vec<String>,
     pub cookie_jar: Option<Arc<CookieJar>>,
@@ -885,6 +888,7 @@ impl ObscuraState {
             title: String::new(),
             media_preferences: Rc::new(Cell::new((false, false))),
             referrer: String::new(),
+            ancestor_origins: Vec::new(),
             navigation_timing: NavigationTiming::default(),
             blocked_urls: Vec::new(),
             cookie_jar: None,
@@ -3259,6 +3263,7 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                 .unwrap_or("\"\"".into())
         }
         "document_referrer" => serde_json::to_string(&gs.referrer).unwrap_or("\"\"".into()),
+        "ancestor_origins" => serde_json::to_string(&gs.ancestor_origins).unwrap_or("[]".into()),
         "document_encoding" => serde_json::to_string(&gs.encoding).unwrap_or("\"UTF-8\"".into()),
         "document_content_type" => {
             serde_json::to_string(&gs.content_type).unwrap_or("\"text/html\"".into())
@@ -5523,6 +5528,36 @@ fn fetch_response(
     }
 }
 
+/// The request a scripted fetch, XHR, script/style load or frame document load
+/// describes, for its fetch metadata.
+#[cfg(feature = "stealth")]
+fn scripted_request_metadata(
+    resource_type: ResourceType, page_origin: &str, document_url: &str, mode: &str,
+    credentials: FetchCredentials,
+) -> Option<ResourceRequest> {
+    let mode = match mode {
+        // A frame's document is a navigation, whatever mode its loader used.
+        _ if resource_type == ResourceType::Document => RequestMode::Navigate,
+        "no-cors" => RequestMode::NoCors,
+        "same-origin" => RequestMode::SameOrigin,
+        "navigate" => return None,
+        _ => RequestMode::Cors,
+    };
+    let credentials = match credentials {
+        FetchCredentials::Omit => RequestCredentials::Omit,
+        FetchCredentials::SameOrigin => RequestCredentials::SameOrigin,
+        FetchCredentials::Include => RequestCredentials::Include,
+    };
+    Some(ResourceRequest {
+        resource_type,
+        initiator: url::Url::parse(page_origin).ok(),
+        referrer: url::Url::parse(document_url).ok(),
+        mode,
+        credentials,
+        max_response_bytes: usize::MAX,
+    })
+}
+
 /// Stealth-mode scripted fetch()/XHR: mirrors op_fetch_url's redirect, SSRF,
 /// and CORS semantics but sends every hop through the wreq stealth client so
 /// the request carries the Chrome TLS fingerprint and client hints. Cookie
@@ -5559,6 +5594,12 @@ async fn stealth_fetch_all(
         .map(|request_origin| request_origin != page_origin)
         .unwrap_or(false);
     let cookie_initiator = url::Url::parse(&page_origin).ok();
+    let document_url = {
+        let st = state.borrow();
+        let url = st.borrow::<SharedState>().borrow().url.clone();
+        url
+    };
+    let metadata = scripted_request_metadata(resource_type, &page_origin, &document_url, &mode, credentials);
 
     let response = loop {
         let parsed_current = match url::Url::parse(&current_url) {
@@ -5574,7 +5615,24 @@ async fn stealth_fetch_all(
         let mut req_headers: HashMap<String, String> = HashMap::new();
         let current_is_cross_origin = parsed_current.origin().ascii_serialization() != page_origin;
         crossed_origin |= current_is_cross_origin;
-        if sends_origin_header(&current_method, current_is_cross_origin) {
+        // Without these the transport sends its navigation profile, so every
+        // script fetch claimed to be a top-level document navigation. A
+        // script-supplied Accept still wins below.
+        let frame_document = resource_type == ResourceType::Document;
+        if let Some(metadata) = &metadata {
+            for (name, value) in metadata.fetch_metadata_headers(&parsed_current, crossed_origin) {
+                req_headers.insert(name.to_string(), value);
+            }
+            if frame_document {
+                // Navigation Accept comes from the transport profile.
+                req_headers.remove("accept");
+                req_headers.insert("sec-fetch-dest".to_string(), "iframe".to_string());
+                req_headers.insert("upgrade-insecure-requests".to_string(), "1".to_string());
+            }
+        }
+        // A navigation sends Origin only when it is not a GET or HEAD.
+        let navigation_skips_origin = frame_document && matches!(current_method.as_str(), "GET" | "HEAD");
+        if sends_origin_header(&current_method, current_is_cross_origin) && !navigation_skips_origin {
             req_headers.insert("origin".to_string(), page_origin.clone());
         }
         for (k, v) in &current_headers {
