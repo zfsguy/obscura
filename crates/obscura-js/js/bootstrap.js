@@ -18726,6 +18726,20 @@ function _runInWorkerScope(scope, source) {
   run.call(scope, scope, source);
 }
 
+// The MessagePorts in a Worker.postMessage transfer list, given either the
+// transfer sequence or an options object carrying one. A worker shares the page
+// realm here, so the message needs no serialization and a transferred port is
+// handed over as the same object; event.ports then matches any port the data
+// refers to. Other transferables are passed along untouched, as before.
+function _workerMessagePorts(options) {
+  if (options === undefined || options === null) return [];
+  const transfer = typeof options[Symbol.iterator] === 'function' ? options : options.transfer;
+  if (transfer === undefined) return [];
+  const ports = Array.from(transfer).filter((item) => _messagePortState.has(item));
+  _messagePortTransferList(ports);
+  return ports;
+}
+
 globalThis.Worker = class Worker {
   constructor(url) {
     if (arguments.length === 0) throw new TypeError("Worker requires a script URL");
@@ -18788,19 +18802,29 @@ globalThis.Worker = class Worker {
       onmessage: null,
       WorkerGlobalScope: function WorkerGlobalScope() {},
       DedicatedWorkerGlobalScope: function DedicatedWorkerGlobalScope() {},
-      postMessage: (msg) => {
+      postMessage: (msg, options) => {
         if (worker._terminated) return;
-        const evt = { data: msg };
-        if (worker.onmessage) worker.onmessage(evt);
-        const ls = worker._listeners['message'] || [];
-        for (const h of ls) h(evt);
+        const ports = _workerMessagePorts(options);
+        // Delivered as a task on the page, never inside the worker's call: an
+        // exception in a page handler belongs to the page, not to the worker.
+        setTimeout(() => {
+          if (worker._terminated) return;
+          const event = new MessageEvent('message', { data: msg, ports });
+          for (const handler of [worker.onmessage, ...(worker._listeners['message'] || [])]) {
+            if (typeof handler !== 'function') continue;
+            try { handler.call(worker, event); }
+            catch (error) { globalThis.reportError?.(error); }
+          }
+        }, 0);
       },
       addEventListener: (type, fn) => {
         if (!scope._ev) scope._ev = {};
         if (!scope._ev[type]) scope._ev[type] = [];
         scope._ev[type].push(fn);
       },
-      close: () => { worker.terminate(); },
+      // The worker stops taking messages; what it already posted is still
+      // delivered, as in a browser. Only terminate() from the page drops it.
+      close: () => { worker._close(); },
       crypto: globalThis.crypto,
       Crypto: globalThis.Crypto,
       TextEncoder: globalThis.TextEncoder,
@@ -18912,14 +18936,16 @@ globalThis.Worker = class Worker {
     } finally {
       if (!this._terminated) {
         this._scope = scope;
-        for (const data of this._pendingMessages.splice(0)) this.postMessage(data);
+        for (const { data, ports } of this._pendingMessages.splice(0)) this.postMessage(data, ports);
       }
     }
   }
-  postMessage(data) {
+  postMessage(data, options) {
     if (this._terminated) return;
+    const ports = _workerMessagePorts(options);
+    if (this._closed) return;
     if (!this._scope) {
-      this._pendingMessages.push(data);
+      this._pendingMessages.push({ data, ports });
       return;
     }
     const worker = this;
@@ -18927,7 +18953,7 @@ globalThis.Worker = class Worker {
       if (worker._terminated || !worker._scope) return;
       const scope = worker._scope;
       try {
-        const event = { data };
+        const event = new MessageEvent('message', { data, ports });
         if (typeof scope.onmessage === 'function') scope.onmessage.call(scope, event);
         const evs = (scope._ev && scope._ev['message']) || [];
         for (const handler of evs.slice()) handler.call(scope, event);
@@ -18939,6 +18965,10 @@ globalThis.Worker = class Worker {
   }
   terminate() {
     this._terminated = true;
+    this._close();
+  }
+  _close() {
+    this._closed = true;
     this._pendingMessages.length = 0;
     this._scope = null;
   }

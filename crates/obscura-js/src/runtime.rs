@@ -8367,6 +8367,109 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn worker_messages_carry_transferred_ports_both_ways() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.execute_script(
+            "worker-transferred-ports",
+            r#"
+            globalThis.__workerReplies = [];
+            const source = `
+                const channel = new MessageChannel();
+                channel.port1.onmessage = event => postMessage(['on worker port', event.data]);
+                postMessage({ port: channel.port2 }, [channel.port2]);
+                onmessage = event => event.ports[0].postMessage(
+                    ['from worker', event.data, event instanceof MessageEvent, event.ports.length]);
+            `;
+            const url = URL.createObjectURL(new Blob([source], { type: 'application/javascript' }));
+            const worker = new Worker(url);
+            worker.onmessage = event => {
+                if (event.data.port) {
+                    __workerReplies.push(['ports', event instanceof MessageEvent,
+                        event.ports.length, event.ports[0] === event.data.port]);
+                    event.ports[0].postMessage('ping');
+                    const back = new MessageChannel();
+                    back.port1.onmessage = reply => __workerReplies.push(reply.data);
+                    worker.postMessage('to worker', { transfer: [back.port2] });
+                } else {
+                    __workerReplies.push(event.data);
+                }
+            };
+        "#,
+        )
+        .unwrap();
+        rt.run_event_loop_bounded(100).await.unwrap();
+        let mut replies: Vec<String> = rt.evaluate("__workerReplies").unwrap().as_array().unwrap()
+            .iter().map(|reply| reply.to_string()).collect();
+        replies.sort();
+        assert_eq!(replies, vec![
+            r#"["from worker","to worker",true,1]"#,
+            r#"["on worker port","ping"]"#,
+            r#"["ports",true,1,true]"#,
+        ]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn worker_close_keeps_messages_it_already_posted() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.execute_script(
+            "worker-close",
+            r#"
+            globalThis.__workerReplies = [];
+            const source = `
+                onmessage = event => postMessage('got ' + event.data);
+                ! async function () { postMessage(await Promise.resolve('before close')); close(); }();
+            `;
+            const url = URL.createObjectURL(new Blob([source], { type: 'application/javascript' }));
+            const worker = new Worker(url);
+            worker.onmessage = event => {
+                __workerReplies.push(event.data);
+                worker.postMessage('after close');
+            };
+        "#,
+        )
+        .unwrap();
+        rt.run_event_loop_bounded(100).await.unwrap();
+        assert_eq!(
+            rt.evaluate("__workerReplies").unwrap(),
+            serde_json::json!(["before close"])
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn worker_messages_reject_bad_port_transfers_and_isolate_handler_errors() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.execute_script(
+            "worker-port-errors",
+            r#"
+            globalThis.__workerReplies = [];
+            globalThis.__pageHandlerCalls = 0;
+            const source = `
+                const { port1 } = new MessageChannel();
+                try { postMessage(null, [port1, port1]); postMessage('accepted duplicate'); }
+                catch (error) { postMessage(error.name); }
+                postMessage('after page handler error');
+            `;
+            const url = URL.createObjectURL(new Blob([source], { type: 'application/javascript' }));
+            const worker = new Worker(url);
+            worker.onerror = () => __workerReplies.push('worker error');
+            worker.onmessage = event => {
+                __workerReplies.push(event.data);
+                if (__pageHandlerCalls++ === 0) throw new Error('page handler');
+            };
+            const { port2 } = new MessageChannel();
+            try { worker.postMessage(null, [port2, port2]); __workerReplies.push('page accepted duplicate'); }
+            catch (error) { __workerReplies.push('page ' + error.name); }
+        "#,
+        )
+        .unwrap();
+        rt.run_event_loop_bounded(100).await.unwrap();
+        assert_eq!(
+            rt.evaluate("__workerReplies").unwrap(),
+            serde_json::json!(["page DataCloneError", "DataCloneError", "after page handler error"])
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn worker_scope_exposes_builtins_as_properties() {
         // Go's wasm_exec uses `self` as its global object and reads
         // self.Object / self.Promise / self.JSON; an undefined one makes the
