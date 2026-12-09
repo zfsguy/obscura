@@ -11151,6 +11151,21 @@ fn element_tag_name(name: &html5ever::QualName) -> String {
     }
 }
 
+/// The computed `background-image` reports an absolute URL, as Chrome does:
+/// an inline or `<style>` reference is resolved against the document base.
+#[cfg(feature = "render")]
+fn absolutize_computed_background_image(
+    snapshot: &mut std::collections::HashMap<&'static str, String>,
+    base_url: Option<&str>,
+) {
+    let Some(value) = snapshot.get_mut("background-image") else { return };
+    let Some(reference) = value.strip_prefix("url(\"").and_then(|rest| rest.strip_suffix("\")")) else { return };
+    if url::Url::parse(reference).is_ok() { return; }
+    let Some(resolved) = base_url.and_then(|base| url::Url::parse(base).ok())
+        .and_then(|base| base.join(reference).ok()) else { return };
+    *value = format!("url(\"{resolved}\")");
+}
+
 #[cfg(feature = "render")]
 #[op2]
 #[string]
@@ -11168,11 +11183,13 @@ fn op_computed_style(
     sample_live_document_animations(&mut gs);
     let base_url = document_base_url_for_javascript_task(&gs);
     if pseudo.is_empty() {
-        if let Some(snapshot) = cascade_only_style(&mut gs, nid, &property, base_url.as_deref()) {
+        if let Some(mut snapshot) = cascade_only_style(&mut gs, nid, &property, base_url.as_deref()) {
+            absolutize_computed_background_image(&mut snapshot, base_url.as_deref());
             return serde_json::json!([false, snapshot]).to_string();
         }
     }
     gs.style_query_cache = None;
+    let document_base = base_url.clone();
     let Some(prepared) = ensure_prepared_render_with_base_url(&mut gs, base_url) else {
         return String::new();
     };
@@ -11189,13 +11206,15 @@ fn op_computed_style(
         return serde_json::json!([true, { "content": content, "display": display }]).to_string();
     }
     if pseudo.is_empty() && obscura_render::dom::NonGeometricStyleCache::supports(&property) {
-        if let Some(snapshot) = prepared.computed_non_geometric_style(nid) {
+        if let Some(mut snapshot) = prepared.computed_non_geometric_style(nid) {
+            absolutize_computed_background_image(&mut snapshot, document_base.as_deref());
             return serde_json::json!([false, snapshot]).to_string();
         }
     }
-    let Some(snapshot) = prepared.computed_style(nid) else {
+    let Some(mut snapshot) = prepared.computed_style(nid) else {
         return String::new();
     };
+    absolutize_computed_background_image(&mut snapshot, document_base.as_deref());
     let custom = prepared.computed_custom_properties(nid).unwrap_or_default();
     let mut object = serde_json::Map::with_capacity(snapshot.len() + custom.len() + 4);
     for (name, value) in snapshot {

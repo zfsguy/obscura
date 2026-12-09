@@ -2921,6 +2921,18 @@ pub(crate) fn non_geometric_computed_style(style: &crate::LayoutStyle) -> HashMa
         "background-color",
         css_color(style.background_color.unwrap_or([0, 0, 0, 0])),
     );
+    // A url() image serializes as Chrome does: double-quoted, with the URL as
+    // stored (stylesheet-relative references are rebased when the sheet loads).
+    // Gradient layers are not serialized here, so they keep the older fallback.
+    if style.background_gradient_layers.is_empty() {
+        out.insert(
+            "background-image",
+            match &style.background_image {
+                Some(url) => format!("url(\"{}\")", url.replace('\\', "\\\\").replace('"', "\\\"")),
+                None => "none".to_string(),
+            },
+        );
+    }
     out.insert(
         "background-origin",
         match style.background_origin {
