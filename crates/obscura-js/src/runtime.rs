@@ -8303,6 +8303,70 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn worker_import_scripts_runs_literal_imports_in_order() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.execute_script(
+            "worker-import-scripts-order",
+            r#"
+            globalThis.__workerReplies = [];
+            const nested = 'data:text/javascript,self.order.push(%22nested%22)';
+            const lib = URL.createObjectURL(new Blob([
+                `self.order = ['lib', this === self]; importScripts('${nested}');`,
+            ], { type: 'application/javascript' }));
+            const source = `
+                importScripts('${lib}', 'data:text/javascript,self.order.push(%22second%22)');
+                postMessage(order);
+            `;
+            const url = URL.createObjectURL(new Blob([source], { type: 'application/javascript' }));
+            const worker = new Worker(url);
+            worker.onmessage = event => __workerReplies.push(event.data);
+        "#,
+        )
+        .unwrap();
+        rt.run_event_loop_bounded(100).await.unwrap();
+        assert_eq!(
+            rt.evaluate("__workerReplies").unwrap(),
+            serde_json::json!([["lib", true, "nested", "second"]])
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn worker_import_scripts_reports_failures_like_chrome() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.execute_script(
+            "worker-import-scripts-failures",
+            r#"
+            globalThis.__workerReplies = [];
+            const source = `
+                const results = [];
+                const computed = 'data:text/javascript,' + 'void 0';
+                const attempts = [
+                    () => importScripts(computed),
+                    () => importScripts('http://[invalid'),
+                    () => importScripts('data:text/javascript,throw new RangeError()'),
+                ];
+                for (const attempt of attempts) {
+                    try { attempt(); results.push('no error'); }
+                    catch (error) { results.push(error.name); }
+                }
+                importScripts();
+                results.push(importScripts.length, String(importScripts).includes('[native code]'));
+                postMessage(results);
+            `;
+            const url = URL.createObjectURL(new Blob([source], { type: 'application/javascript' }));
+            const worker = new Worker(url);
+            worker.onmessage = event => __workerReplies.push(event.data);
+        "#,
+        )
+        .unwrap();
+        rt.run_event_loop_bounded(100).await.unwrap();
+        assert_eq!(
+            rt.evaluate("__workerReplies").unwrap(),
+            serde_json::json!([["NetworkError", "SyntaxError", "RangeError", 0, true]])
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn worker_scope_exposes_builtins_as_properties() {
         // Go's wasm_exec uses `self` as its global object and reads
         // self.Object / self.Promise / self.JSON; an undefined one makes the

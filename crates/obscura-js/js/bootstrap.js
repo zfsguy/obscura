@@ -413,12 +413,15 @@ globalThis.__markParserScripts = function(nids) {
   for (const nid of nids || []) __obscuraCore.ops.op_script_mark_started(+nid, _realmFrameId);
 };
 async function __fetchDynClassicScript(task) {
+  return _fetchClassicScriptBody(task.url, task.pageOrigin);
+}
+async function _fetchClassicScriptBody(url, pageOrigin) {
   let body;
-  if (task.url.startsWith('data:')) {
-    body = _decodeDataScriptUrl(task.url);
+  if (url.startsWith('data:')) {
+    body = _decodeDataScriptUrl(url);
   } else {
     const raw = await __obscuraCore.ops.op_fetch_url(
-      task.url, "GET", "{}", new Uint8Array(0), task.pageOrigin, "no-cors", "same-origin", "Script"
+      url, "GET", "{}", new Uint8Array(0), pageOrigin, "no-cors", "same-origin", "Script"
     );
     const parsed = JSON.parse(raw);
     // The HTML script-fetch algorithm treats an unsuccessful HTTP response
@@ -18635,6 +18638,94 @@ const WORKER_GLOBALS = [
   'TransformStream', 'XMLHttpRequest', 'WebSocket', 'indexedDB', 'navigator', 'DOMException',
 ];
 
+// importScripts() is synchronous, but workers here run on the page isolate,
+// which has no synchronous network I/O. Before a worker's source runs, fetch
+// the importScripts() targets it names as string literals, and those the
+// fetched scripts name in turn, so the call runs them from memory in order.
+// A target computed at run time cannot be known in advance; importing one
+// fails like a failed load (issue #827).
+const _WORKER_IMPORT_DEPTH = 3;
+const _WORKER_IMPORT_LIMIT = 32;
+
+function _workerImportLiterals(source) {
+  const found = [];
+  const call = /\bimportScripts\s*\(/g;
+  const space = /\s/;
+  let match;
+  while ((match = call.exec(source)) !== null) {
+    let i = call.lastIndex;
+    for (;;) {
+      while (i < source.length && space.test(source[i])) i++;
+      const literal = _workerStringLiteral(source, i);
+      if (!literal) break;
+      found.push(literal.value);
+      i = literal.end;
+      while (i < source.length && space.test(source[i])) i++;
+      if (source[i] !== ',') break;
+      i++;
+    }
+  }
+  return found;
+}
+
+// The string literal starting at source[start], or null when there is none
+// there (including a template literal with substitutions).
+function _workerStringLiteral(source, start) {
+  const quote = source[start];
+  if (quote !== "'" && quote !== '"' && quote !== '`') return null;
+  const escapes = { b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' };
+  let value = '';
+  for (let i = start + 1; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === quote) return { value, end: i + 1 };
+    if (quote === '`' && ch === '$' && source[i + 1] === '{') return null;
+    if (quote !== '`' && (ch === '\n' || ch === '\r')) return null;
+    if (ch !== '\\') { value += ch; continue; }
+    const next = source[++i];
+    if (next === undefined) return null;
+    if (escapes[next] !== undefined) {
+      value += escapes[next];
+    } else if (next === 'x' || next === 'u') {
+      let hex;
+      if (next === 'u' && source[i + 1] === '{') {
+        const close = source.indexOf('}', i + 2);
+        if (close < 0) return null;
+        hex = source.slice(i + 2, close);
+        i = close;
+      } else {
+        hex = source.slice(i + 1, i + (next === 'x' ? 3 : 5));
+        i += hex.length;
+      }
+      if (!/^[0-9a-fA-F]+$/.test(hex) || (next === 'x' && hex.length !== 2)
+          || (next === 'u' && source[i] !== '}' && hex.length !== 4)) return null;
+      const codePoint = parseInt(hex, 16);
+      if (codePoint > 0x10FFFF) return null;
+      value += String.fromCodePoint(codePoint);
+    } else if (next === '\r') {
+      if (source[i + 1] === '\n') i++;
+    } else if (next !== '\n' && next !== '\u2028' && next !== '\u2029') {
+      value += next === '0' ? '\0' : next;
+    }
+  }
+  return null;
+}
+
+async function _fetchWorkerImport(url) {
+  if (url.startsWith('blob:')) {
+    const body = globalThis.__blobStore?.[url];
+    if (body === undefined) throw new TypeError('Failed to fetch');
+    return body;
+  }
+  return _fetchClassicScriptBody(url, _realmOrigin());
+}
+
+// Direct eval preserves script directives and resolves bare names against the
+// worker scope.
+function _runInWorkerScope(scope, source) {
+  const run = new Function('scope', 'source', 'with (scope) { eval(source); }');
+  run.call(scope, scope, source);
+}
+
 globalThis.Worker = class Worker {
   constructor(url) {
     if (arguments.length === 0) throw new TypeError("Worker requires a script URL");
@@ -18651,13 +18742,18 @@ globalThis.Worker = class Worker {
     this._scope = null;
     this._url = url;
     this._pendingMessages = [];
+    this._imports = new Map();
     const worker = this;
 
     const blob = globalThis.__blobStore?.[url];
     if (blob) {
       worker._code = blob;
       // Auto-start on next tick so caller can set onmessage first.
-      setTimeout(() => worker._autoRun(), 0);
+      setTimeout(() => {
+        const imports = worker._preloadImports();
+        if (imports) imports.then(() => worker._autoRun());
+        else worker._autoRun();
+      }, 0);
       return;
     }
     (async () => {
@@ -18665,6 +18761,7 @@ globalThis.Worker = class Worker {
         const resp = await fetch(url);
         worker._url = resp.url || url;
         worker._code = await resp.text();
+        await worker._preloadImports();
         if (!worker._terminated) worker._autoRun();
       } catch(e) { if (worker.onerror) worker.onerror(e); }
     })();
@@ -18724,7 +18821,25 @@ globalThis.Worker = class Worker {
       },
       console: globalThis.console,
       performance: globalThis.performance,
+      importScripts(...urls) {
+        // Every URL is resolved before any script runs.
+        const resolved = urls.map((url) => {
+          const href = _urlResolveOp(`${url}`, workerUrl);
+          if (!href) {
+            throw new DOMException(`Failed to execute 'importScripts' on 'WorkerGlobalScope': The URL '${url}' is invalid.`, 'SyntaxError');
+          }
+          return href;
+        });
+        for (const href of resolved) {
+          const loaded = worker._imports.get(href);
+          if (!loaded || loaded.body === undefined) {
+            throw new DOMException(`Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '${href}' failed to load.`, 'NetworkError');
+          }
+          _runInWorkerScope(scope, loaded.body);
+        }
+      },
     };
+    _markNative(scope.importScripts);
     _markNative(Object.getOwnPropertyDescriptor(scope, 'location').get);
     Object.defineProperty(scope, 'Request', {value:class Request extends RequestImpl {
       constructor(input, init = {}) {
@@ -18758,14 +18873,39 @@ globalThis.Worker = class Worker {
     Object.defineProperty(scope, 'globalThis', { value: scope, writable: true, configurable: true });
     return scope;
   }
+  // Fetch the string-literal importScripts() targets of the worker source, then
+  // those of the fetched scripts, a few levels deep. URLs resolve against the
+  // worker's URL, as importScripts resolves them. Returns null when the source
+  // names none.
+  _preloadImports() {
+    let literals = _workerImportLiterals(String(this._code));
+    if (!literals.length) return null;
+    const worker = this;
+    return (async () => {
+      for (let depth = 0; depth < _WORKER_IMPORT_DEPTH && literals.length && !worker._terminated; depth++) {
+        const urls = [];
+        for (const literal of literals) {
+          const url = _urlResolveOp(literal, worker._url);
+          if (!url || worker._imports.has(url) || worker._imports.size >= _WORKER_IMPORT_LIMIT) continue;
+          worker._imports.set(url, null);
+          urls.push(url);
+        }
+        const results = await Promise.all(urls.map((url) => _fetchWorkerImport(url).then(
+          (body) => ({ body: String(body) }), (error) => ({ error }))));
+        literals = [];
+        results.forEach((result, index) => {
+          worker._imports.set(urls[index], result);
+          if (result.body !== undefined) literals.push(..._workerImportLiterals(result.body));
+        });
+      }
+    })();
+  }
   _autoRun() {
     if (this._terminated || this._scope || this._code === undefined) return;
     const scope = this._makeScope();
     try {
-      // Direct eval preserves script directives and resolves bare handler names
-      // against the worker scope. Run once so message closures retain their state.
-      const fn = new Function('scope', 'source', 'with (scope) { eval(source); }');
-      fn.call(scope, scope, this._code);
+      // Run once so message closures retain their state.
+      _runInWorkerScope(scope, this._code);
     } catch(e) {
       console.error('Worker error:', e.message);
       if (this.onerror) this.onerror(e);
