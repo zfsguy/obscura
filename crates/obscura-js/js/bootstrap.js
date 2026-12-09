@@ -5530,7 +5530,7 @@ class Element extends Node {
         })
       : __obscuraCore.ops.op_fetch_url(
       fullUrl, method, headers, body, pageOrigin,
-      'no-cors', submission ? 'include' : 'same-origin', 'Document'
+      'no-cors', 'include', 'Document'
     );
     load.then(raw => {
       if (el._iframeRequest !== request) return;
@@ -8274,8 +8274,44 @@ function __locationSetPart(part, value) {
   u[part] = String(value);
   __locationNavigate(u.href, false);
 }
+// A read-only, array-like list of strings, as location.ancestorOrigins returns.
+const _domStringListItems = new WeakMap();
+class DOMStringList {
+  constructor() { throw new TypeError('Illegal constructor'); }
+  get length() { return _domStringListFor(this).length; }
+  item(index) {
+    const items = _domStringListFor(this);
+    index = Number(index) >>> 0;
+    return index < items.length ? items[index] : null;
+  }
+  contains(string) { return _domStringListFor(this).includes(String(string)); }
+}
+function _domStringListFor(list) {
+  const items = _domStringListItems.get(list);
+  if (!items) throw new TypeError('Illegal invocation');
+  return items;
+}
+function _makeDOMStringList(items) {
+  const list = Object.create(DOMStringList.prototype);
+  _domStringListItems.set(list, items.slice());
+  items.forEach((item, index) => Object.defineProperty(list, index, { value: item, enumerable: true }));
+  return Object.preventExtensions(list);
+}
+Object.defineProperty(DOMStringList.prototype, Symbol.iterator, {
+  value: Array.prototype.values, writable: true, configurable: true,
+});
+Object.defineProperty(DOMStringList.prototype, Symbol.toStringTag, { value: 'DOMStringList', configurable: true });
+_markNative(DOMStringList);
+_markNative(Object.getOwnPropertyDescriptor(DOMStringList.prototype, 'length').get);
+_markNative(DOMStringList.prototype.item);
+_markNative(DOMStringList.prototype.contains);
+globalThis.DOMStringList = DOMStringList;
+let _ancestorOrigins = null;
+
 globalThis.location = {
   get href() { return __currentUrl(); },
+  // The origins of the documents that embed this one, nearest first.
+  get ancestorOrigins() { return _ancestorOrigins ??= _makeDOMStringList(_domParse('ancestor_origins') || []); },
   set href(url) { __locationNavigate(url, false); },
   get origin() { try { return new URL(this.href).origin; } catch { return ""; } },
   get protocol() { try { return new URL(this.href).protocol; } catch { return ""; } },

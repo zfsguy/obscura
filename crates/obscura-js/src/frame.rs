@@ -106,6 +106,17 @@ impl FrameRealm {
         state.navigation_timing.record("domLoading");
         state.dom = Some(parse_html(html));
         state.url = url.to_string();
+        // What the frame's document knows of the one that embeds it: the
+        // referrer its request carried, and nearest first, the origins above it.
+        let creator = realms.borrow().by_frame_id(parent_frame_id)
+            .or_else(|| (parent_frame_id == 0).then(|| parent.page_state()));
+        if let Some(creator) = creator {
+            let creator = creator.borrow();
+            let creator_origin = creator.inherited_origin.clone().unwrap_or_else(|| origin_of(&creator.url));
+            state.referrer = obscura_net::default_referrer(&creator.url, url).unwrap_or_default();
+            state.ancestor_origins = std::iter::once(creator_origin)
+                .chain(creator.ancestor_origins.iter().cloned()).collect();
+        }
         state.frame_id = frame_id;
         state.parent_frame_id = parent_frame_id;
         state.scripting_enabled = scripting_enabled;
