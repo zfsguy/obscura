@@ -222,6 +222,9 @@ enum PendingFrameWork {
         parent_frame_id: u32,
         frame_url: String,
         urls: Vec<String>,
+        /// The first `style_count` entries of `urls` are linked stylesheets;
+        /// the rest are scripts.
+        style_count: usize,
         next_url: usize,
         sources: std::collections::HashMap<String, String>,
     },
@@ -1276,10 +1279,20 @@ impl Page {
             };
             // Discover author scripts before preload code can mutate the frame
             // DOM, preserving the existing preparation order.
-            let urls = match self.js.as_mut() {
+            let script_urls = match self.js.as_mut() {
                 Some(js) => realm.external_script_urls(js),
                 None => Vec::new(),
             };
+            // A linked stylesheet is fetched with the scripts and applied before
+            // they run: a pending sheet blocks script execution in a browser.
+            let mut urls = if frame.url == "about:blank" {
+                Vec::new()
+            } else {
+                realm.external_stylesheet_urls()
+            };
+            urls.retain(|url| !script_urls.contains(url));
+            let style_count = urls.len();
+            urls.extend(script_urls);
 
             if let Some(js) = self.js.as_mut() {
                 if let Err(error) = realm.set_viewport(
@@ -1315,27 +1328,37 @@ impl Page {
                 parent_frame_id,
                 frame_url,
                 urls,
+                style_count,
                 next_url: 0,
                 sources: std::collections::HashMap::new(),
             });
         }
 
-        while let Some((frame_id, url)) = self.pending_frame_work.front().and_then(|pending| {
-            let PendingFrameWork::Attached {
-                frame_id,
-                urls,
-                next_url,
-                ..
-            } = pending
-            else {
-                return None;
-            };
-            urls.get(*next_url).cloned().map(|url| (*frame_id, url))
-        }) {
+        while let Some((frame_id, url, stylesheet_initiator)) =
+            self.pending_frame_work.front().and_then(|pending| {
+                let PendingFrameWork::Attached {
+                    frame_id,
+                    frame_url,
+                    urls,
+                    style_count,
+                    next_url,
+                    ..
+                } = pending
+                else {
+                    return None;
+                };
+                let stylesheet_initiator = (*next_url < *style_count).then(|| frame_url.clone());
+                urls.get(*next_url).cloned().map(|url| (*frame_id, url, stylesheet_initiator))
+            })
+        {
             let source = if self.should_block_url(&url) {
                 None
             } else if let Ok(parsed) = Url::parse(&url) {
-                match self.do_fetch(&parsed).await {
+                let fetched = match stylesheet_initiator {
+                    Some(frame_url) => self.fetch_frame_stylesheet(&parsed, &frame_url).await,
+                    None => self.do_fetch(&parsed).await,
+                };
+                match fetched {
                     Ok(response) => Some(String::from_utf8_lossy(&response.body).into_owned()),
                     Err(error) => {
                         tracing::warn!("frame script {} failed: {}", url, error);
@@ -1390,6 +1413,9 @@ impl Page {
         // Initial blank documents finish synchronously during insertion.
         if frame_url != "about:blank" {
             if let Some(js) = self.js.as_mut() {
+                if let Err(error) = self.frames[index].install_stylesheets(js, &sources) {
+                    tracing::debug!("frame {} stylesheets failed: {error}", frame_url);
+                }
                 for problem in self.frames[index]
                     .run_document_scripts(js, |url| sources.get(url).cloned())
                 {
@@ -1983,6 +2009,28 @@ impl Page {
             return client.fetch_navigation_request_from_document(url, method, body, headers, initiator, Some(&self.callbacks)).await;
         }
         self.http_client.fetch_navigation_request_from_document(url, method, body, headers, initiator, Some(&self.callbacks)).await
+    }
+
+    /// A frame document's linked stylesheet, requested as a style load from the
+    /// frame's document.
+    async fn fetch_frame_stylesheet(
+        &self,
+        url: &Url,
+        frame_url: &str,
+    ) -> Result<Response, ObscuraNetError> {
+        let Ok(initiator) = Url::parse(frame_url) else {
+            return self.do_fetch(url).await;
+        };
+        let request = ResourceRequest::subresource(ResourceType::Stylesheet, &initiator);
+        #[cfg(feature = "stealth")]
+        if let Some(ref stealth) = self.stealth_client {
+            return stealth
+                .fetch_resource_with_callbacks(url, request, Some(&self.callbacks))
+                .await;
+        }
+        self.http_client
+            .fetch_resource_with_callbacks(url, request, Some(&self.callbacks))
+            .await
     }
 
     async fn do_fetch(&self, url: &Url) -> Result<Response, ObscuraNetError> {
@@ -9883,6 +9931,65 @@ mod tests {
         page.dom = Some(parse_html(html));
         page.init_js();
         page
+    }
+
+    async fn spawn_frame_stylesheet_server(
+        requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let requests = requests.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = [0u8; 4096];
+                    let read = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..read]).to_string();
+                    let (content_type, body) = if request.starts_with("GET /child.css ") {
+                        requests.lock().unwrap().push(request.to_ascii_lowercase());
+                        ("text/css", "#mark{color:rgb(1, 2, 3)}")
+                    } else if request.starts_with("GET /child.html ") {
+                        ("text/html", "<html><head><link rel=\"stylesheet\" href=\"/child.css\"></head>\
+                         <body><div id=\"mark\"></div><script>\
+                         window.__seen = getComputedStyle(document.getElementById('mark')).color;\
+                         </script></body></html>")
+                    } else {
+                        ("text/html", "<html><body></body></html>")
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    // A frame's linked stylesheet blocks the scripts after it. Widgets read
+    // their own computed styles from an inline script as the frame starts.
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn frame_scripts_run_after_the_frames_linked_stylesheets() {
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let base = spawn_frame_stylesheet_server(requests.clone()).await;
+        let mut page = import_map_test_page("frame-stylesheet", &base, "<html><body></body></html>");
+        let script = "new Promise(resolve => { const frame = document.createElement('iframe'); \
+            frame.onload = () => { \
+              const doc = frame.contentDocument; \
+              resolve([frame.contentWindow.__seen, doc.styleSheets.length, \
+                frame.contentWindow.getComputedStyle(doc.getElementById('mark')).color]); }; \
+            frame.src = '/child.html'; document.body.appendChild(frame); })";
+        let evaluated = page.evaluate_for_cdp_with_timeout(script, true, true, 2_000).await.unwrap();
+        assert_eq!(
+            evaluated.value.unwrap(),
+            serde_json::json!(["rgb(1, 2, 3)", 1, "rgb(1, 2, 3)"]),
+        );
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "the sheet is fetched once: {requests:?}");
+        assert!(requests[0].contains("sec-fetch-dest: style"), "{}", requests[0]);
     }
 
     #[tokio::test(flavor = "current_thread")]

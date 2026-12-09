@@ -20715,6 +20715,31 @@ const _documentMembers = Object.freeze(Object.fromEntries([
   ['sendFrameMessage', _sendRealmMessage],
 ]));
 
+// Stylesheet text the host fetched for this frame's links is applied before the
+// document's scripts run, as a pending sheet blocks scripts in a browser.
+globalThis.__obscura_install_frame_stylesheets = function (sheets) {
+  const doc = globalThis.document;
+  if (!doc || !sheets) return;
+  const origin = _realmOrigin();
+  const base = (() => { try { return doc.baseURI || _domParse('document_url'); } catch (e) { return _domParse('document_url'); } })();
+  for (const link of doc.querySelectorAll('link[href]')) {
+    const rel = (link.getAttribute('rel') || '').toLowerCase().split(/\s+/);
+    if (!rel.includes('stylesheet')) continue;
+    let url; try { url = new URL(link.getAttribute('href'), base).href; } catch (e) { continue; }
+    const text = sheets[url];
+    if (typeof text !== 'string') continue;
+    // A sheet with imports takes the asynchronous loader, which follows them.
+    if (/@import\s/i.test(text)) { _loadLinkedStylesheet(link); continue; }
+    try {
+      let originClean = false;
+      try { originClean = new URL(url).origin === origin; } catch (e) {}
+      __obscuraCore.ops.op_external_stylesheet_set(link._nid, _rebaseCssUrls(text, url), url, originClean, _realmFrameId);
+      try { _registerLinkedStylesheet(link, url); } catch (e) {}
+      setTimeout(() => { try { _fireResourceEvent(link, 'load'); } catch (e) {} }, 0);
+    } catch (e) {}
+  }
+};
+
 globalThis.__obscura_init_frames = function() {
   // A parser-created <iframe src> never went through the src setter, so
   // nothing had started its load and the frame stayed empty (issue #600).
