@@ -511,6 +511,28 @@ mod tests {
     }
 
     #[test]
+    fn stealth_frame_reports_its_top_level_windows_geometry() {
+        let geometry = "[outerWidth, outerHeight, screenX, screenY, screen.width, screen.height,\
+                         screen.availWidth, screen.availHeight, screen.availTop]";
+        let mut parent = ObscuraJsRuntime::new();
+        parent.set_dom(parse_html("<html><body><iframe></iframe></body></html>"));
+        parent.set_url("https://parent.example/");
+        parent.set_stealth(true);
+        parent.set_platform("MacIntel", "macOS", "15.0.0");
+        parent.set_viewport(1280.0, 720.0);
+        parent.run_page_init();
+        let frame = FrameRealm::new(&mut parent, 1, 0, "https://child.example/",
+            "<html><body>Child</body></html>").unwrap();
+        frame.set_viewport(&mut parent, 304.0, 78.0).unwrap();
+
+        let expected = serde_json::json!([1280, 807, 22, 52, 1920, 1080, 1920, 960, 30]);
+        assert_eq!(parent.evaluate(geometry).unwrap(), expected);
+        assert_eq!(frame.evaluate(&mut parent, geometry).unwrap(), expected);
+        assert_eq!(frame.evaluate(&mut parent, "[innerWidth, innerHeight]").unwrap(),
+            serde_json::json!([304, 78]));
+    }
+
+    #[test]
     fn frame_shadow_root_lookup_does_not_read_parent() {
         let mut parent = page("https://parent.example/",
             "<html><body><div id='host'>Parent</div></body></html>");

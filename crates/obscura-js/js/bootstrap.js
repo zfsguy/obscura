@@ -29,7 +29,7 @@ const __obscuraCore = globalThis.Deno.core;
     '__obscura_webdriverLinkTextMatches', '__obscura_webdriverElementInfo',
     '__obscura_wrapNode',
     '__obscura_screen_emulated', '__obscura_screen_w', '__obscura_screen_h',
-    '__obscura_viewport_w', '__obscura_viewport_h',
+    '__obscura_viewport_w', '__obscura_viewport_h', '__obscura_window_geometry',
     '__obscura_frameId', '__obscura_parentFrameId', '__obscura_frameWindows',
     '__obscura_frameObjects', '__obscura_frameElements', '__obscura_deliverMessage',
     '__obscura_liveFrameIds', '__obscura_forgetFrame',
@@ -8886,9 +8886,78 @@ function _applyScreenSize(w, h, emulated) {
   } else {
     globalThis.screen = new Screen(w, h, w, emulated ? h : h - 40);
   }
-  globalThis.outerWidth = Math.max(w, globalThis.innerWidth);
-  globalThis.outerHeight = Math.max(globalThis.screen.availHeight, globalThis.innerHeight);
+  _syncWindowGeometry();
 }
+// Desktop Chrome's window around its viewport, per claimed platform: the frame
+// added to the viewport (side borders; tab strip plus toolbar), the menu bar
+// height, and the screen height the OS keeps for itself (menu bar plus Dock,
+// or the taskbar). Screens are common 1x desktop sizes, smallest first.
+const _stealthWindowMetrics = {
+  macOS: { frameW: 0, frameH: 87, menuBar: 30, reserved: 120,
+    screens: [[1920, 1080], [2560, 1440], [3440, 1440], [3840, 2160]] },
+  Windows: { frameW: 16, frameH: 88, menuBar: 0, reserved: 48,
+    screens: [[1366, 768], [1920, 1080], [2560, 1440], [3440, 1440], [3840, 2160]] },
+  Linux: { frameW: 8, frameH: 85, menuBar: 0, reserved: 40,
+    screens: [[1366, 768], [1920, 1080], [2560, 1440], [3440, 1440], [3840, 2160]] },
+};
+// Where a window opens, measured from the corner of the available area.
+const _stealthWindowInset = 22;
+let _stealthWindowApplied = false;
+function _applyStealthWindowGeometry(geometry) {
+  const screen = globalThis.screen;
+  screen._w = geometry[0]; screen._h = geometry[1];
+  screen._availW = geometry[0]; screen._availH = geometry[2];
+  screen.availTop = geometry[3];
+  globalThis.outerWidth = geometry[4]; globalThis.outerHeight = geometry[5];
+  globalThis.screenX = globalThis.screenLeft = geometry[6];
+  globalThis.screenY = globalThis.screenTop = geometry[7];
+  _stealthWindowApplied = true;
+}
+// Keeps the window around the viewport. Outside stealth, and whenever the
+// embedder sets a screen size, the window covers the screen and is never
+// smaller than the viewport. A stealth session instead reports the window a
+// desktop browser has: the viewport plus the browser's own frame, placed
+// inside the screen's available area, on the smallest common screen that
+// holds it. The fingerprint's random screen is not used there, because it is
+// drawn without regard to the viewport: a 1280x720 "screen" exactly the size
+// of the viewport, or a 3840x2160 one around a 1280x720 page, describes no
+// desktop browser.
+function _syncWindowGeometry() {
+  const screen = globalThis.screen;
+  const vw = globalThis.innerWidth, vh = globalThis.innerHeight;
+  let geometry = null;
+  if (globalThis.__obscura_stealth && screen instanceof Screen) {
+    if ((globalThis.__obscura_frameId >>> 0) !== 0) {
+      // A frame reports its top-level window's screen and outer size.
+      const carried = typeof globalThis.__obscura_window_geometry === 'string'
+        ? globalThis.__obscura_window_geometry.split(',').map(Number) : [];
+      if (carried.length === 8 && carried.every(Number.isFinite)) geometry = carried;
+    } else {
+      const metrics = _stealthWindowMetrics[globalThis.__obscura_ua_platform || 'Windows'];
+      const explicitScreen = Number.isFinite(globalThis.__obscura_screen_w) && globalThis.__obscura_screen_w > 0
+        && Number.isFinite(globalThis.__obscura_screen_h) && globalThis.__obscura_screen_h > 0;
+      if (metrics && !explicitScreen) {
+        const outerW = vw + metrics.frameW, outerH = vh + metrics.frameH;
+        const needW = outerW + 2 * _stealthWindowInset;
+        const needH = outerH + _stealthWindowInset + metrics.reserved;
+        const size = metrics.screens.find(s => s[0] >= needW && s[1] >= needH) || [needW, needH];
+        geometry = [size[0], size[1], size[1] - metrics.reserved, metrics.menuBar, outerW, outerH,
+          _stealthWindowInset, metrics.menuBar + _stealthWindowInset];
+      }
+      globalThis.__obscura_window_geometry = geometry ? geometry.join(',') : undefined;
+    }
+  }
+  if (geometry) { _applyStealthWindowGeometry(geometry); return; }
+  if (_stealthWindowApplied) {
+    _stealthWindowApplied = false;
+    if (screen instanceof Screen) screen.availTop = 0;
+    globalThis.screenX = globalThis.screenLeft = 0;
+    globalThis.screenY = globalThis.screenTop = 0;
+  }
+  globalThis.outerWidth = Math.max(screen.width, vw);
+  globalThis.outerHeight = Math.max(screen.availHeight, vh);
+}
+globalThis.__obscura_sync_window_geometry = _syncWindowGeometry;
 globalThis.__obscura_set_screen_override = function(w, h, emulated) {
   globalThis.__obscura_screen_emulated = !!emulated;
   if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
@@ -17186,6 +17255,7 @@ function _ensureInitialFrameRealm(element, srcdoc) {
     delete child.__bootstrap;
     for (const name of ['__obscura_ua', '__obscura_platform', '__obscura_ua_platform',
                        '__obscura_ua_platform_version', '__obscura_stealth',
+                       '__obscura_window_geometry',
                        '__obscura_geo_lat', '__obscura_geo_lon']) {
       if (globalThis[name] !== undefined) child[name] = globalThis[name];
     }
@@ -20799,8 +20869,7 @@ globalThis.__obscura_init = (function(skipFrames, onWrittenLoad) {
   // standalone runtime has the same 1x default as Obscura's render surface.
   globalThis.devicePixelRatio = 1;
   globalThis.innerWidth = vw; globalThis.innerHeight = vh;
-  globalThis.outerWidth = Math.max(sw, vw);
-  globalThis.outerHeight = Math.max(globalThis.screen.availHeight, vh);
+  _syncWindowGeometry();
 
   var hwValues = globalThis.__obscura_stealth ? [4, 6, 8, 12, 16] : [2, 4, 6, 8, 12, 16];
   globalThis.__obscura_hw = hwValues[Math.floor(_fpRand(400) * hwValues.length)];
