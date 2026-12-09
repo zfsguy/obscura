@@ -389,6 +389,47 @@ impl FrameRealm {
             .collect()
     }
 
+    /// Absolute URLs of the frame's `<link rel=stylesheet href>` sheets, in
+    /// document order. A pending stylesheet blocks the scripts after it, so the
+    /// host fetches these before `run_document_scripts`.
+    pub fn external_stylesheet_urls(&self) -> Vec<String> {
+        let Some(state) = self.realms.borrow().by_frame_id(self.frame_id) else { return Vec::new() };
+        let state = state.borrow();
+        let Some(dom) = state.dom.as_ref() else { return Vec::new() };
+        let Ok(nodes) = dom.query_selector_all("link") else { return Vec::new() };
+        let mut urls = Vec::new();
+        for id in nodes {
+            let href = dom.with_node(id, |node| {
+                let rel = node.get_attribute("rel").unwrap_or("").to_ascii_lowercase();
+                if !rel.split_ascii_whitespace().any(|token| token == "stylesheet") { return None; }
+                if node.get_attribute("disabled").is_some() { return None; }
+                node.get_attribute("href").filter(|href| !href.is_empty()).map(str::to_string)
+            }).flatten();
+            let Some(href) = href else { continue };
+            let resolved = self.resolve(&href);
+            if !urls.contains(&resolved) { urls.push(resolved); }
+        }
+        urls
+    }
+
+    /// Installs stylesheet text the host fetched for this frame's links, before
+    /// the document's scripts run.
+    pub fn install_stylesheets(
+        &self,
+        parent: &mut ObscuraJsRuntime,
+        sources: &std::collections::HashMap<String, String>,
+    ) -> Result<(), String> {
+        let urls = self.external_stylesheet_urls();
+        let sheets: serde_json::Map<String, serde_json::Value> = urls.into_iter()
+            .filter_map(|url| sources.get(&url).map(|css| (url, serde_json::Value::String(css.clone()))))
+            .collect();
+        if sheets.is_empty() { return Ok(()); }
+        let payload = serde_json::Value::Object(sheets).to_string();
+        self.execute_script(parent, &format!(
+            "globalThis.__obscura_install_frame_stylesheets && globalThis.__obscura_install_frame_stylesheets({payload});"
+        ))
+    }
+
     /// Resolves a subresource URL against the frame's own document URL, not the
     /// parent's. A relative `src` in a frame is relative to the frame.
     fn resolve(&self, src: &str) -> String {
