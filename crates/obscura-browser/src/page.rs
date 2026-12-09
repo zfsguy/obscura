@@ -9907,6 +9907,49 @@ mod tests {
         page
     }
 
+    // Widgets carry data in a stylesheet's `background-image` and read it back
+    // through the computed style, which reported an empty string.
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn computed_style_reports_the_background_image() {
+        let mut page = import_map_test_page(
+            "computed-background-image",
+            "http://example.test",
+            "<html><head><style>\
+             #data{background-image:url(\"data:image/png;base64,AAAA\")}\
+             #relative{background-image:url(img/dot.png)}\
+             #gradient{background-image:linear-gradient(red,blue)}\
+             </style></head><body><div id=\"data\"></div><div id=\"relative\"></div>\
+             <div id=\"inline\" style=\"background-image:url('/abs.png')\"></div>\
+             <div id=\"plain\"></div><div id=\"gradient\"></div></body></html>",
+        );
+        let script = "['data', 'relative', 'inline', 'plain'].map(id => { \
+            const style = getComputedStyle(document.getElementById(id)); \
+            return [style.backgroundImage, style.getPropertyValue('background-image')]; })";
+        let evaluated = page.evaluate_for_cdp_with_timeout(script, true, true, 2_000).await.unwrap();
+        let expected = [
+            "url(\"data:image/png;base64,AAAA\")",
+            "url(\"http://example.test/app/img/dot.png\")",
+            "url(\"http://example.test/abs.png\")",
+            "none",
+        ];
+        assert_eq!(
+            evaluated.value.unwrap(),
+            serde_json::json!(expected.map(|value| [value, value])),
+        );
+        // A gradient is not serialized yet; it must not be reported as "none".
+        let gradient = page
+            .evaluate_for_cdp_with_timeout(
+                "getComputedStyle(document.getElementById('gradient')).backgroundImage",
+                true,
+                true,
+                2_000,
+            )
+            .await
+            .unwrap();
+        assert_ne!(gradient.value.unwrap(), serde_json::json!("none"));
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn module_graph_and_evaluation_share_one_active_budget() {
         use std::io::{Read as _, Write as _};
