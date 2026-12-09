@@ -1105,12 +1105,13 @@ impl ObscuraJsRuntime {
     ) {
         use deno_core::v8;
 
-        const IDENTITY_GLOBALS: [&str; 7] = [
+        const IDENTITY_GLOBALS: [&str; 8] = [
             "__obscura_ua",
             "__obscura_platform",
             "__obscura_ua_platform",
             "__obscura_ua_platform_version",
             "__obscura_stealth",
+            "__obscura_window_geometry",
             "__obscura_geo_lat",
             "__obscura_geo_lon",
         ];
@@ -1785,8 +1786,7 @@ impl ObscuraJsRuntime {
                 "globalThis.__obscura_viewport_w={width};\
                  globalThis.__obscura_viewport_h={height};\
                  globalThis.innerWidth={width};globalThis.innerHeight={height};\
-                 globalThis.outerWidth=Math.max(globalThis.screen.width,{width});\
-                 globalThis.outerHeight=Math.max(globalThis.screen.availHeight,{height});\
+                 globalThis.__obscura_sync_window_geometry();\
                  globalThis.__obscura_recompute_media_queries();\
                  if(globalThis.visualViewport){{\
                    globalThis.visualViewport.width={width};\
@@ -11985,6 +11985,106 @@ mod tests {
         rt.set_viewport(390.0, 844.0);
         rt.set_screen_size_override(Some((360.0, 800.0)), true);
         assert_eq!(rt.evaluate(size).unwrap(), serde_json::json!([390, 844, 390, 844]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stealth_window_is_the_viewport_plus_the_browser_frame_on_a_screen_that_holds_it() {
+        let geometry = "[outerWidth, outerHeight, screenX, screenY, screenLeft, screenTop,\
+                         screen.width, screen.height, screen.availWidth, screen.availHeight,\
+                         screen.availTop]";
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(parse_html("<html><body></body></html>"));
+        rt.set_stealth(true);
+        rt.set_platform("MacIntel", "macOS", "15.0.0");
+        rt.set_viewport(1280.0, 720.0);
+        rt.set_screen_size_override(None, false);
+        rt.run_page_init();
+        // Whatever screen the fingerprint drew, the window is 87 px taller than
+        // the viewport, sits below the menu bar, and fits the available area.
+        assert_eq!(
+            rt.evaluate(geometry).unwrap(),
+            serde_json::json!([1280, 807, 22, 52, 22, 52, 1920, 1080, 1920, 960, 30])
+        );
+
+        // A larger viewport moves to the next screen that holds its window.
+        rt.set_viewport(1920.0, 1080.0);
+        assert_eq!(
+            rt.evaluate(geometry).unwrap(),
+            serde_json::json!([1920, 1167, 22, 52, 22, 52, 2560, 1440, 2560, 1320, 30])
+        );
+
+        // Device metrics without a screen size keep the desktop window.
+        rt.set_viewport(1024.0, 768.0);
+        rt.set_screen_size_override(None, true);
+        assert_eq!(
+            rt.evaluate(geometry).unwrap(),
+            serde_json::json!([1024, 855, 22, 52, 22, 52, 1920, 1080, 1920, 960, 30])
+        );
+
+        // No listed screen holds this window, so the screen is sized to it.
+        rt.set_viewport(4000.0, 2200.0);
+        assert_eq!(
+            rt.evaluate(geometry).unwrap(),
+            serde_json::json!([4000, 2287, 22, 52, 22, 52, 4044, 2429, 4044, 2309, 30])
+        );
+
+        // An explicit screen size is the embedder's choice and is left alone.
+        rt.set_viewport(1280.0, 720.0);
+        rt.set_screen_size_override(Some((1280.0, 720.0)), true);
+        assert_eq!(
+            rt.evaluate(geometry).unwrap(),
+            serde_json::json!([1280, 720, 0, 0, 0, 0, 1280, 720, 1280, 720, 0])
+        );
+        rt.set_screen_size_override(None, false);
+        assert_eq!(
+            rt.evaluate(geometry).unwrap(),
+            serde_json::json!([1280, 807, 22, 52, 22, 52, 1920, 1080, 1920, 960, 30])
+        );
+        assert_eq!(
+            rt.evaluate("['__obscura_window_geometry', '__obscura_sync_window_geometry']\
+                         .some(name => Reflect.ownKeys(window).includes(name))")
+                .unwrap(),
+            serde_json::json!(false)
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stealth_window_frame_follows_the_claimed_platform() {
+        let geometry = "[outerWidth, outerHeight, screenX, screenY, screen.width, screen.height,\
+                         screen.availHeight, screen.availTop]";
+        for (platform, ua_platform, expected) in [
+            ("Win32", "Windows", serde_json::json!([1296, 808, 22, 22, 1920, 1080, 1032, 0])),
+            ("Linux x86_64", "Linux", serde_json::json!([1288, 805, 22, 22, 1920, 1080, 1040, 0])),
+        ] {
+            let mut rt = ObscuraJsRuntime::new();
+            rt.set_dom(parse_html("<html><body></body></html>"));
+            rt.set_stealth(true);
+            rt.set_platform(platform, ua_platform, "15.0.0");
+            rt.set_viewport(1280.0, 720.0);
+            rt.run_page_init();
+            assert_eq!(rt.evaluate(geometry).unwrap(), expected, "{ua_platform}");
+
+            rt.set_viewport(800.0, 600.0);
+            assert_eq!(
+                rt.evaluate("[screen.width, screen.height]").unwrap(),
+                serde_json::json!([1366, 768]),
+                "{ua_platform}"
+            );
+        }
+
+        // A platform with no desktop window to describe keeps the default.
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(parse_html("<html><body></body></html>"));
+        rt.set_stealth(true);
+        rt.set_platform("Linux armv81", "Android", "14.0.0");
+        rt.set_viewport(412.0, 915.0);
+        rt.run_page_init();
+        assert_eq!(
+            rt.evaluate("[outerWidth >= innerWidth, outerHeight >= innerHeight, screenX, screenY,\
+                          outerWidth === Math.max(screen.width, innerWidth)]")
+                .unwrap(),
+            serde_json::json!([true, true, 0, 0, true])
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
